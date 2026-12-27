@@ -54,3 +54,9 @@ release from the matching `WhatsNew.md` section.
 
 MIT - see [LICENSE.txt](LICENSE.txt). Lead Developer: Peterson Fernandes
 ([PureLogicCode.com](https://www.purelogiccode.com)).
+
+## Security
+
+Please report vulnerabilities privately through
+[GitHub Security Advisories](https://github.com/purelogiccode/LibFuseSharp/security/advisories/new).
+See [`SECURITY.md`](SECURITY.md) for the security policy, supported versions and scope.

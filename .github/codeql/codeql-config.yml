@@ -1,0 +1,19 @@
+name: LibFuseSharp CodeQL configuration
+
+# Only analyze the library. Tests and build output are not part of the shipped
+# package and mostly produce maintainability-only recommendations.
+paths-ignore:
+  - LibFuseSharp.Tests/**
+  - '**/obj/**'
+  - '**/bin/**'
+
+# LibFuseSharp is a native-interop library: catching and logging unexpected
+# exceptions at the FUSE callback boundary and calling libfuse through P/Invoke
+# are core design decisions, not defects.
+query-filters:
+  - exclude:
+      id: cs/catch-of-all-exceptions
+  - exclude:
+      id: cs/unmanaged-code
+  - exclude:
+      id: cs/call-to-unmanaged-code

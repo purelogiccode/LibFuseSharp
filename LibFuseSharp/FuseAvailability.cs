@@ -127,7 +127,7 @@ public static class FuseAvailability
         {
             try
             {
-                if (File.Exists(Path.Combine(directory, executable)))
+                if (File.Exists(Path.Join(directory, executable)))
                 {
                     return true;
                 }

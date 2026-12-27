@@ -662,9 +662,8 @@ public sealed class FuseFileSystem
             return names;
         }
 
-        foreach (var child in children)
+        foreach (var name in children.Select(static child => child.FileName))
         {
-            var name = child.FileName;
             if (string.IsNullOrEmpty(name) ||
                 name is "\\" or "/" ||
                 name.Contains('/') ||

@@ -27,7 +27,7 @@ public class FuseInteropTests
     [Fact]
     public void TryLoadLibrary_WithOnlyBogusCandidate_ReturnsFalse()
     {
-        var bogus = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".dll");
+        var bogus = Path.Join(Path.GetTempPath(), Guid.NewGuid() + ".dll");
 
         Assert.False(FuseInterop.TryLoadLibrary([bogus], out var libraryPath));
         Assert.Null(libraryPath);
@@ -40,7 +40,7 @@ public class FuseInteropTests
     [Fact]
     public void Check_WithOnlyBogusCandidate_ReturnsFalse()
     {
-        var bogus = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".dll");
+        var bogus = Path.Join(Path.GetTempPath(), Guid.NewGuid() + ".dll");
         var originalError = Console.Error;
         using var suppressed = new StringWriter();
         Console.SetError(suppressed);
@@ -124,7 +124,7 @@ public class FuseInteropTests
     [Fact]
     public void TryLoadLibrary_WithBlankCandidates_ReturnsFalseWithoutThrowing()
     {
-        var bogus = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".dll");
+        var bogus = Path.Join(Path.GetTempPath(), Guid.NewGuid() + ".dll");
 
         Assert.False(FuseInterop.TryLoadLibrary([string.Empty, "   ", bogus], out var libraryPath));
         Assert.Null(libraryPath);

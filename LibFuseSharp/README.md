@@ -56,7 +56,10 @@ var exitCode = fs.Run("/mnt/myvolume", debug: false, onMounted: () => Console.Wr
 `SIGTERM` or `SIGHUP`. Call `fs.Exit()` from any thread to request a shutdown (for example
 when your application closes). External unmounts (`umount`, `fusermount3 -u`, Finder eject) close
 the FUSE device; `fuse_loop` then returns `-ENODEV`, which is treated as a normal end of the
-session once `init` ran, so `Run` returns `0`.
+session once `init` ran, so `Run` returns `0`. If `fuse_loop` returns `-ENODEV` before `init`
+(for example when the macOS mount helper fails because the macFUSE extension is disabled or not
+approved), the mount did not complete: `Run` returns `1` and logs the condition at Information
+level as an environment issue rather than an application error.
 
 To check only whether mounting is possible — without printing installation guidance — use:
 

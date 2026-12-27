@@ -221,21 +221,7 @@ public sealed class FuseFileSystem
                 using var sighup = PosixSignalRegistration.Create(PosixSignal.SIGHUP, OnPosixSignal);
 
                 var loopResult = FuseInterop.FuseLoop(fuse);
-                if (IsCleanUnmountResult(loopResult, _initialized))
-                {
-                    if (loopResult != 0)
-                    {
-                        // ENODEV means the kernel closed the FUSE device because the
-                        // volume was unmounted elsewhere (umount, Finder eject, ...).
-                        // That is a normal way to end a session, not a failure.
-                        Log.Information("The volume was unmounted externally.");
-                    }
-
-                    return 0;
-                }
-
-                Log.Error("fuse_loop failed with {Result}", loopResult);
-                return 1;
+                return HandleLoopResult(loopResult);
             }
             finally
             {
@@ -247,6 +233,36 @@ public sealed class FuseFileSystem
         {
             FuseInterop.FuseDestroy(fuse);
         }
+    }
+
+    private int HandleLoopResult(int loopResult)
+    {
+        if (IsMountStartFailure(loopResult, _initialized))
+        {
+            // On macOS mounting is delayed and asynchronous: a failed mount helper or
+            // disabled/unapproved macFUSE extension makes fuse_loop return -ENODEV before
+            // init ran. That is an environment condition, not an application defect, so
+            // log it at Information. Consumer applications forward Error logs to bug reporting.
+            Log.Information("The FUSE mount did not complete: fuse_loop returned {Result} before initialization.",
+                loopResult);
+            return 1;
+        }
+
+        if (IsCleanUnmountResult(loopResult, _initialized))
+        {
+            if (loopResult != 0)
+            {
+                // ENODEV means the kernel closed the FUSE device because the volume was
+                // unmounted elsewhere (umount, Finder eject, ...). That is a normal way
+                // to end a session, not a failure.
+                Log.Information("The volume was unmounted externally.");
+            }
+
+            return 0;
+        }
+
+        Log.Error("fuse_loop failed with {Result}", loopResult);
+        return 1;
     }
 
     /// <summary>
@@ -261,6 +277,20 @@ public sealed class FuseFileSystem
     internal static bool IsCleanUnmountResult(int loopResult, bool sessionInitialized)
     {
         return loopResult == 0 || (loopResult == -PosixError.Enodev && sessionInitialized);
+    }
+
+    /// <summary>
+    /// Determines whether a <c>fuse_loop</c> result is an environment-level mount failure:
+    /// <c>-ENODEV</c> before the <c>init</c> callback ran. On macOS the mount helper runs
+    /// asynchronously, so a failed mount (for example a disabled macFUSE extension) ends
+    /// the loop with <c>-ENODEV</c> before the session initializes.
+    /// </summary>
+    /// <param name="loopResult">The value returned by <c>fuse_loop</c>.</param>
+    /// <param name="sessionInitialized">Whether the FUSE <c>init</c> callback ran.</param>
+    /// <returns><see langword="true"/> when the mount session failed to start; otherwise <see langword="false"/>.</returns>
+    internal static bool IsMountStartFailure(int loopResult, bool sessionInitialized)
+    {
+        return loopResult == -PosixError.Enodev && !sessionInitialized;
     }
 
     private void OnPosixSignal(PosixSignalContext context)

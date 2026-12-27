@@ -39,6 +39,28 @@ public class FuseSessionResultTests
     }
 
     /// <summary>
+    /// Verifies ENODEV before the init callback is classified as an environment-level mount
+    /// start failure, which is logged at Information level instead of Error.
+    /// </summary>
+    [Fact]
+    public void IsMountStartFailure_EnodevBeforeInit_IsMountFailure()
+    {
+        Assert.True(FuseFileSystem.IsMountStartFailure(-PosixError.Enodev, sessionInitialized: false));
+    }
+
+    /// <summary>
+    /// Verifies an initialized session ending with ENODEV is an external unmount, not a mount
+    /// start failure, and zero is never a mount start failure.
+    /// </summary>
+    [Fact]
+    public void IsMountStartFailure_OtherResults_AreNotMountFailures()
+    {
+        Assert.False(FuseFileSystem.IsMountStartFailure(-PosixError.Enodev, sessionInitialized: true));
+        Assert.False(FuseFileSystem.IsMountStartFailure(0, sessionInitialized: false));
+        Assert.False(FuseFileSystem.IsMountStartFailure(-5, sessionInitialized: false));
+    }
+
+    /// <summary>
     /// Verifies other loop errors keep their failure semantics regardless of initialization.
     /// </summary>
     /// <param name="loopResult">The result returned by <c>fuse_loop</c>.</param>

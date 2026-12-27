@@ -13,7 +13,10 @@ public static class FuseAvailability
     /// installation guidance when the library is missing.
     /// </summary>
     /// <param name="libraryPath">When this method returns, the FUSE library that was found.</param>
-    /// <returns><see langword="true"/> when mounting can be attempted; otherwise <see langword="false"/>.</returns>
+    /// <returns>
+    /// <see langword="true"/> when mounting can be attempted; otherwise <see langword="false"/>.
+    /// Always <see langword="false"/> on operating systems other than Linux and macOS.
+    /// </returns>
     public static bool Check(out string? libraryPath)
     {
         return Check(out libraryPath, candidates: null);
@@ -30,7 +33,10 @@ public static class FuseAvailability
     /// When <see langword="true"/> (the default), missing-library guidance is printed.
     /// Capability probes pass <see langword="false"/> so they remain side-effect free.
     /// </param>
-    /// <returns><see langword="true"/> when mounting can be attempted; otherwise <see langword="false"/>.</returns>
+    /// <returns>
+    /// <see langword="true"/> when mounting can be attempted; otherwise <see langword="false"/>.
+    /// Always <see langword="false"/> on operating systems other than Linux and macOS.
+    /// </returns>
     public static bool Check(out string? libraryPath, IEnumerable<string>? candidates, bool printInstructions = true)
     {
         try
@@ -73,9 +79,20 @@ public static class FuseAvailability
             Log.Debug(ex, "Could not query the FUSE API version");
         }
 
-        if (!OperatingSystem.IsLinux())
+        if (OperatingSystem.IsMacOS())
         {
             return true;
+        }
+
+        if (!OperatingSystem.IsLinux())
+        {
+            if (printInstructions)
+            {
+                Console.Error.WriteLine("Error: LibFuseSharp supports only Linux and macOS.");
+            }
+
+            Log.Information("FUSE check failed: the operating system is not supported.");
+            return false;
         }
 
         if (!File.Exists("/dev/fuse"))

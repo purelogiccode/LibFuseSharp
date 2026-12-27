@@ -3,12 +3,15 @@
 [![NuGet](https://img.shields.io/nuget/v/LibFuseSharp.svg?label=NuGet)](https://www.nuget.org/packages/LibFuseSharp/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/purelogiccode/LibFuseSharp/blob/master/LICENSE.txt)
 [![.NET 8 | 9 | 10](https://img.shields.io/badge/.NET-8%20%7C%209%20%7C%2010-512bd4.svg?logo=dotnet&logoColor=white)](https://dotnet.microsoft.com/download/dotnet)
+[![CI](https://github.com/purelogiccode/LibFuseSharp/actions/workflows/ci.yml/badge.svg)](https://github.com/purelogiccode/LibFuseSharp/actions/workflows/ci.yml)
+[![Changelog](https://img.shields.io/badge/Changelog-WhatsNew.md-blue)](https://github.com/purelogiccode/LibFuseSharp/blob/master/WhatsNew.md)
 
 A FUSE 3 high-level mount library for .NET on Linux ([libfuse3](https://github.com/libfuse/libfuse))
 and macOS ([macFUSE](https://macfuse.io)). Implement a read-only volume, mount it with one call,
 and probe the runtime before you mount.
 
 Source: [purelogiccode/LibFuseSharp](https://github.com/purelogiccode/LibFuseSharp).
+Release notes: [`WhatsNew.md`](https://github.com/purelogiccode/LibFuseSharp/blob/master/WhatsNew.md).
 Used by [SimpleXisoDrive](https://github.com/purelogiccode/SimpleXisoDrive) and
 [CHDMounter](https://github.com/purelogiccode/CHDMounter).
 
@@ -21,7 +24,10 @@ Used by [SimpleXisoDrive](https://github.com/purelogiccode/SimpleXisoDrive) and
 
 Set the `LIBFUSESHARP_LIBRARY` environment variable to override the FUSE library path
 used for probing and loading (mainly useful for tests and custom installations). The legacy
-`SIMPLEXISODRIVE_FUSE_LIBRARY` name is still honored as a fallback.
+`SIMPLEXISODRIVE_FUSE_LIBRARY` name is still honored as a fallback when `LIBFUSESHARP_LIBRARY`
+is unset or empty.
+
+`FuseAvailability.Check` returns `false` on operating systems other than Linux and macOS.
 
 ## Quick start
 
@@ -42,6 +48,11 @@ public sealed class MyVolume : IFuseVolume
 }
 ```
 
+`ReadFile` receives a buffer limited to the requested range and must return a byte count between
+`0` and `buffer.Length`; invalid counts are reported to libfuse as `EIO`. Directory child names
+are POSIX file names: empty names, `.`, `..`, names containing `/` or NUL, and duplicates are
+ignored. Unimplemented operations return `ENOSYS`, and write access is rejected.
+
 Check the runtime, then mount (blocks until unmounted):
 
 ```csharp
@@ -53,15 +64,20 @@ var exitCode = fs.Run("/mnt/myvolume", debug: false, onMounted: () => Console.Wr
 ```
 
 `FuseFileSystem.Run` drives the FUSE session manually and shuts it down cleanly on `Ctrl+C`,
-`SIGTERM` or `SIGHUP`. Call `fs.Exit()` from any thread to request a shutdown (for example
-when your application closes). External unmounts (`umount`, `fusermount3 -u`, Finder eject) close
-the FUSE device; `fuse_loop` then returns `-ENODEV`, which is treated as a normal end of the
-session once `init` ran, so `Run` returns `0`. If `fuse_loop` returns `-ENODEV` before `init`
-(for example when the macOS mount helper fails because the macFUSE extension is disabled or not
-approved), the mount did not complete: `Run` returns `1` and logs the condition at Information
-level as an environment issue rather than an application error.
+`SIGTERM` or `SIGHUP`. Call `fs.Exit()` from any thread - including `onMounted` or a volume
+callback - to request a shutdown (for example when your application closes); the wake-up runs
+off the calling thread so it cannot deadlock the single-threaded FUSE loop. Only one session can
+run on an instance at a time, and a blank mount point returns a non-zero exit code without
+touching native code.
 
-To check only whether mounting is possible — without printing installation guidance — use:
+External unmounts (`umount`, `fusermount3 -u`, Finder eject) close the FUSE device;
+`fuse_loop` then returns `-ENODEV`, which is treated as a normal end of the session once `init`
+ran, so `Run` returns `0`. If `fuse_loop` returns `-ENODEV` before `init` (for example when the
+macOS mount helper fails because the macFUSE extension is disabled or not approved), the mount did
+not complete: `Run` returns `1`, prints a diagnostic to stderr and logs the condition at
+Information level as an environment issue rather than an application error.
+
+To check only whether mounting is possible - without printing installation guidance - use:
 
 ```csharp
 if (FuseAvailability.Check(out _, candidates: null, printInstructions: false))
@@ -74,13 +90,14 @@ if (FuseAvailability.Check(out _, candidates: null, printInstructions: false))
 |------|-------------|
 | `IFuseVolume` | Read-only volume: label, size, entry lookup, directory listing and file reads. Paths are POSIX-style (`/` is the root). |
 | `IFuseEntry` | A single file or directory: name, `IsDirectory` and `Size`. |
-| `FuseFileSystem` | Serves a volume through the FUSE 3 high-level API (read-only). `Run(mountPoint, debug, onMounted)` blocks until unmount; `Exit()` requests a clean shutdown. |
+| `FuseFileSystem` | Serves a volume through the FUSE 3 high-level API (read-only). `Run(mountPoint, debug, onMounted)` blocks until unmount; `Exit()` requests a clean shutdown from any thread. |
 | `FuseAvailability` | `Check(out libraryPath)` probes libfuse3/macFUSE and `/dev/fuse` and prints installation guidance when missing. |
 
 The volume is exposed read-only: `open` rejects write access, macOS `setattr` returns `EROFS`,
-and unimplemented operations fail with `ENOSYS`.
+and unimplemented operations fail with `ENOSYS`. File and directory timestamps use
+`VolumeCreationTime`.
 
 ## License
 
-MIT — see [LICENSE.txt](https://github.com/purelogiccode/LibFuseSharp/blob/master/LICENSE.txt).
+MIT - see [LICENSE.txt](https://github.com/purelogiccode/LibFuseSharp/blob/master/LICENSE.txt).
 Lead Developer: Peterson Fernandes ([PureLogicCode.com](https://www.purelogiccode.com)).

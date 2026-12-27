@@ -21,6 +21,11 @@ public sealed class FuseFileSystem
     private readonly IFuseVolume _vfs;
     private readonly bool _isMacOs = OperatingSystem.IsMacOS();
     private readonly bool _isArm64 = RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
+#if NET9_0_OR_GREATER
+    private readonly Lock _sessionLock = new();
+#else
+    private readonly object _sessionLock = new();
+#endif
 
     // The delegates are stored so the GC keeps them alive for the whole mount.
     private readonly GetAttrDelegate _getAttr;
@@ -31,10 +36,12 @@ public sealed class FuseFileSystem
     private readonly ReadDirDelegate _readDir;
     private readonly InitDelegate _init;
 
-    private string _mountPoint = string.Empty;
+    private volatile string _mountPoint = string.Empty;
     private Action? _onMounted;
     private IntPtr _fuseHandle;
-    private bool _initialized;
+    private int _sessionGeneration;
+    private int _runActive;
+    private volatile bool _initialized;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="FuseFileSystem"/> class over a volume.
@@ -42,6 +49,8 @@ public sealed class FuseFileSystem
     /// <param name="vfs">The volume to expose.</param>
     public FuseFileSystem(IFuseVolume vfs)
     {
+        ArgumentNullException.ThrowIfNull(vfs);
+
         try
         {
             // The DllImport("fuse3") declarations only resolve after the resolver is
@@ -67,10 +76,10 @@ public sealed class FuseFileSystem
     }
 
     /// <summary>
-    /// Mounts the volume and blocks until it is unmounted (Ctrl+C, SIGTERM or
+    /// Mounts the volume and blocks until it is unmounted (Ctrl+C, SIGTERM, SIGHUP or
     /// <c>umount</c>). The FUSE session is driven manually instead of via
     /// <c>fuse_main_real</c> so that managed signal handlers can request a clean
-    /// exit through <c>fuse_exit</c>.
+    /// exit through <c>fuse_exit</c>. Only one session can run on an instance at a time.
     /// </summary>
     /// <param name="mountPoint">The existing directory to mount on.</param>
     /// <param name="debug">When <see langword="true"/>, enables libfuse debug output.</param>
@@ -78,28 +87,51 @@ public sealed class FuseFileSystem
     /// <returns>Zero on a clean unmount; otherwise, a non-zero exit code.</returns>
     public int Run(string mountPoint, bool debug, Action? onMounted)
     {
+        if (Interlocked.Exchange(ref _runActive, 1) != 0)
+        {
+            Console.Error.WriteLine("Error: a FUSE session is already running on this instance.");
+            Log.Information("Run was called while a FUSE session is already running.");
+            return 1;
+        }
+
         try
         {
-            return RunCore(mountPoint, debug, onMounted);
+            try
+            {
+                return RunCore(mountPoint, debug, onMounted);
+            }
+            catch (Exception ex)
+            {
+                // A mount/session setup failure is an environment condition.
+                Log.Information(ex, "FUSE session failed for '{MountPoint}'", mountPoint);
+                Console.Error.WriteLine($"Error: {ex.Message}");
+                return 1;
+            }
         }
-        catch (Exception ex)
+        finally
         {
-            // A mount/session setup failure is an environment condition.
-            Log.Information(ex, "FUSE session failed for '{MountPoint}'", mountPoint);
-            Console.Error.WriteLine($"Error: {ex.Message}");
-            return 1;
+            Volatile.Write(ref _runActive, 0);
         }
     }
 
     private int RunCore(string mountPoint, bool debug, Action? onMounted)
     {
+        if (string.IsNullOrWhiteSpace(mountPoint))
+        {
+            Console.Error.WriteLine("Error: a mount point is required.");
+            Log.Information("FUSE mount failed: the mount point is empty.");
+            return 1;
+        }
+
         _mountPoint = mountPoint;
         _onMounted = onMounted;
         _initialized = false;
 
         var arguments = BuildArguments(debug);
         var strings = new IntPtr[arguments.Length];
-        var argv = Marshal.AllocHGlobal(arguments.Length * IntPtr.Size);
+
+        // One extra slot keeps argv NULL-terminated like a POSIX argv vector.
+        var argv = Marshal.AllocHGlobal((arguments.Length + 1) * IntPtr.Size);
         try
         {
             for (var i = 0; i < arguments.Length; i++)
@@ -107,6 +139,8 @@ public sealed class FuseFileSystem
                 strings[i] = Marshal.StringToCoTaskMemUTF8(arguments[i]);
                 Marshal.WriteIntPtr(argv, i * IntPtr.Size, strings[i]);
             }
+
+            Marshal.WriteIntPtr(argv, arguments.Length * IntPtr.Size, IntPtr.Zero);
 
             var args = new FuseArgs { Argc = arguments.Length, Argv = argv, Allocated = 0 };
             try
@@ -215,7 +249,12 @@ public sealed class FuseFileSystem
 
             try
             {
-                _fuseHandle = fuse;
+                lock (_sessionLock)
+                {
+                    _fuseHandle = fuse;
+                    _sessionGeneration++;
+                }
+
                 using var sigint = PosixSignalRegistration.Create(PosixSignal.SIGINT, OnPosixSignal);
                 using var sigterm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, OnPosixSignal);
                 using var sighup = PosixSignalRegistration.Create(PosixSignal.SIGHUP, OnPosixSignal);
@@ -225,7 +264,11 @@ public sealed class FuseFileSystem
             }
             finally
             {
-                _fuseHandle = IntPtr.Zero;
+                lock (_sessionLock)
+                {
+                    _fuseHandle = IntPtr.Zero;
+                }
+
                 FuseInterop.FuseUnmount(fuse);
             }
         }
@@ -243,6 +286,8 @@ public sealed class FuseFileSystem
             // disabled/unapproved macFUSE extension makes fuse_loop return -ENODEV before
             // init ran. That is an environment condition, not an application defect, so
             // log it at Information. Consumer applications forward Error logs to bug reporting.
+            Console.Error.WriteLine(
+                $"Error: the FUSE mount at '{_mountPoint}' did not complete (fuse_loop returned {loopResult} before initialization).");
             Log.Information("The FUSE mount did not complete: fuse_loop returned {Result} before initialization.",
                 loopResult);
             return 1;
@@ -304,42 +349,77 @@ public sealed class FuseFileSystem
 
     /// <summary>
     /// Requests a clean shutdown of the running FUSE session. Safe to call from any
-    /// thread; does nothing when the session has not started or has already ended.
+    /// thread (including from inside the <c>onMounted</c> callback or a volume callback);
+    /// does nothing when the session has not started or has already ended.
     /// </summary>
     public void Exit()
     {
-        var fuse = _fuseHandle;
-        if (fuse == IntPtr.Zero)
+        IntPtr fuse;
+        int sessionGeneration;
+        lock (_sessionLock)
         {
-            return;
-        }
+            fuse = _fuseHandle;
+            if (fuse == IntPtr.Zero)
+            {
+                return;
+            }
 
-        try
-        {
-            FuseInterop.FuseExit(fuse);
-        }
-        catch (Exception ex)
-        {
-            Log.Error(ex, "fuse_exit failed");
-        }
+            sessionGeneration = _sessionGeneration;
 
-        WakeUpLoop();
-    }
-
-    private void WakeUpLoop()
-    {
-        // A single pending FUSE request wakes the loop so it observes the exit flag.
-        // statfs is used because the kernel never serves it from cache.
-        for (var attempt = 0; attempt < 20 && _fuseHandle != IntPtr.Zero; attempt++)
-        {
             try
             {
-                FuseInterop.PokeMountPoint(_mountPoint);
+                FuseInterop.FuseExit(fuse);
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "fuse_exit failed");
+            }
+        }
+
+        var mountPoint = _mountPoint;
+
+        // A single pending FUSE request wakes the loop so it observes the exit flag.
+        // Do this off the calling thread: calling statfs synchronously from a FUSE
+        // callback (such as onMounted) would deadlock the single-threaded loop because
+        // that same thread is the only one that can service the resulting statfs request.
+        ThreadPool.QueueUserWorkItem(_ => WakeUpLoop(fuse, sessionGeneration, mountPoint));
+    }
+
+    private void WakeUpLoop(IntPtr fuse, int sessionGeneration, string mountPoint)
+    {
+        // statfs is used because the kernel never serves it from cache.
+        for (var attempt = 0; attempt < 20; attempt++)
+        {
+            lock (_sessionLock)
+            {
+                if (_fuseHandle != fuse || _sessionGeneration != sessionGeneration)
+                {
+                    return;
+                }
+            }
+
+            var poked = false;
+            try
+            {
+                poked = FuseInterop.PokeMountPoint(mountPoint);
             }
             catch (Exception ex)
             {
                 // The mount may already be gone; the loop then exits on its own.
-                Log.Debug(ex, "FUSE loop wake-up poke failed for '{MountPoint}'", _mountPoint);
+                Log.Debug(ex, "FUSE loop wake-up poke failed for '{MountPoint}'", mountPoint);
+            }
+
+            if (poked)
+            {
+                return;
+            }
+
+            lock (_sessionLock)
+            {
+                if (_fuseHandle != fuse || _sessionGeneration != sessionGeneration)
+                {
+                    return;
+                }
             }
 
             Thread.Sleep(50);
@@ -447,17 +527,28 @@ public sealed class FuseFileSystem
                 return 0;
             }
 
-            var bytesToRead = (int)Math.Min((long)size, entry.Size - offset);
+            var requestedBytes = Math.Min(size, (ulong)(entry.Size - offset));
+            var bytesToRead = (int)Math.Min(requestedBytes, int.MaxValue);
             if (bytesToRead <= 0)
             {
                 return 0;
             }
 
+            int readCount;
             unsafe
             {
                 var span = new Span<byte>((void*)buffer, bytesToRead);
-                return _vfs.ReadFile(entry, span, offset);
+                readCount = _vfs.ReadFile(entry, span, offset);
             }
+
+            if (!IsValidReadResult(readCount, bytesToRead))
+            {
+                Log.Error("FUSE read for '{Path}' at offset {Offset} returned {Count}, expected 0..{Max}",
+                    SafePath(path), offset, readCount, bytesToRead);
+                return -PosixError.Eio;
+            }
+
+            return readCount;
         }
         catch (IOException ex)
         {
@@ -471,6 +562,11 @@ public sealed class FuseFileSystem
             Log.Error(ex, "FUSE read failed for '{Path}' at offset {Offset}", SafePath(path), offset);
             return -PosixError.Eio;
         }
+    }
+
+    internal static bool IsValidReadResult(int readCount, int requestedBytes)
+    {
+        return readCount >= 0 && readCount <= requestedBytes;
     }
 
     private int StatFs(IntPtr path, IntPtr statvfs)
@@ -527,7 +623,7 @@ public sealed class FuseFileSystem
 
     internal static int FillDirectory(List<string> names, long offset, Func<IntPtr, long, int> fill)
     {
-        var start = offset <= 0 ? 0 : (int)offset;
+        var start = offset <= 0 ? 0 : offset >= names.Count ? names.Count : (int)offset;
         for (var i = start; i < names.Count; i++)
         {
             var name = Marshal.StringToCoTaskMemUTF8(names[i]);
@@ -549,22 +645,36 @@ public sealed class FuseFileSystem
 
     private List<string> GetDirectoryNames(string fusePath)
     {
+        return BuildDirectoryNames(fusePath, _vfs.GetFolderList(fusePath));
+    }
+
+    internal static List<string> BuildDirectoryNames(string fusePath, IEnumerable<IFuseEntry>? children)
+    {
         var names = new List<string> { "." };
+        var reserved = new HashSet<string>(StringComparer.Ordinal) { ".", ".." };
         if (!string.Equals(fusePath, "/", StringComparison.Ordinal))
         {
             names.Add("..");
         }
 
-        foreach (var child in _vfs.GetFolderList(fusePath))
+        if (children is null)
         {
-            if (string.IsNullOrEmpty(child.FileName) ||
-                string.Equals(child.FileName, "\\", StringComparison.Ordinal) ||
-                string.Equals(child.FileName, "/", StringComparison.Ordinal))
+            return names;
+        }
+
+        foreach (var child in children)
+        {
+            var name = child.FileName;
+            if (string.IsNullOrEmpty(name) ||
+                name is "\\" or "/" ||
+                name.Contains('/') ||
+                name.Contains('\0') ||
+                !reserved.Add(name))
             {
                 continue;
             }
 
-            names.Add(child.FileName);
+            names.Add(name);
         }
 
         return names;
@@ -574,7 +684,7 @@ public sealed class FuseFileSystem
     {
         var time = ToUnixTime(_vfs.VolumeCreationTime);
         var mode = (int)(entry.IsDirectory ? DirectoryMode : FileMode);
-        var size = entry.IsDirectory ? 0 : entry.Size;
+        var size = entry.IsDirectory ? 0 : Math.Max(0, entry.Size);
 
         if (_isArm64)
         {
@@ -591,7 +701,7 @@ public sealed class FuseFileSystem
             Marshal.WriteInt64(stat, 56, BlockSize); // st_blksize
         }
 
-        Marshal.WriteInt64(stat, 64, (size + 511) / 512); // st_blocks
+        Marshal.WriteInt64(stat, 64, ToBlockCount(size)); // st_blocks
         WriteTimespec(stat, 72, time); // st_atim
         WriteTimespec(stat, 88, time); // st_mtim
         WriteTimespec(stat, 104, time); // st_ctim
@@ -600,7 +710,7 @@ public sealed class FuseFileSystem
     private void WriteMacStat(IntPtr stat, IFuseEntry entry)
     {
         var time = ToUnixTime(_vfs.VolumeCreationTime);
-        var size = entry.IsDirectory ? 0 : entry.Size;
+        var size = entry.IsDirectory ? 0 : Math.Max(0, entry.Size);
 
         Marshal.WriteInt32(stat, 0, 0); // st_dev
         Marshal.WriteInt16(stat, 4, unchecked((short)(entry.IsDirectory ? DirectoryMode : FileMode))); // st_mode
@@ -614,8 +724,18 @@ public sealed class FuseFileSystem
         WriteTimespec(stat, 64, time); // st_ctimespec
         WriteTimespec(stat, 80, time); // st_birthtimespec
         Marshal.WriteInt64(stat, 96, size); // st_size
-        Marshal.WriteInt64(stat, 104, (size + 511) / 512); // st_blocks
+        Marshal.WriteInt64(stat, 104, ToBlockCount(size)); // st_blocks
         Marshal.WriteInt32(stat, 112, BlockSize); // st_blksize
+    }
+
+    internal static long ToBlockCount(long size)
+    {
+        if (size <= 0)
+        {
+            return 0;
+        }
+
+        return (size / 512) + (size % 512 == 0 ? 0 : 1);
     }
 
     private static void WriteTimespec(IntPtr buffer, int offset, long seconds)
@@ -680,7 +800,19 @@ public sealed class FuseFileSystem
                 return "LibFuseSharp";
             }
 
-            return result.Length > 32 ? result[..32] : result;
+            if (result.Length <= 32)
+            {
+                return result;
+            }
+
+            // Do not split a surrogate pair when truncating.
+            var length = 32;
+            if (char.IsHighSurrogate(result[length - 1]))
+            {
+                length--;
+            }
+
+            return result[..length];
         }
         catch (Exception ex)
         {

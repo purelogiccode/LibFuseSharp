@@ -1,0 +1,8 @@
+root = true
+
+[*.cs]
+# This project is a library: its public API is consumed by external packages,
+# not by the solution itself, so these two global-usage rules are false positives.
+resharper_unused_member_global_highlighting = none
+resharper_member_can_be_private_global_highlighting = none
+resharper_unused_type_global_highlighting = none

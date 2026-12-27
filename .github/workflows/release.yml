@@ -1,0 +1,228 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to verify and package (for example 1.0.2); manual runs do not publish
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+
+jobs:
+  verify:
+    name: verify and package
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve and verify version
+        id: version
+        shell: pwsh
+        run: |
+          if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
+            $version = '${{ inputs.version }}'
+          } else {
+            $tag = '${{ github.ref_name }}'
+            if (-not $tag.StartsWith('v')) {
+              throw "Release tags must start with 'v' (for example v1.0.2)."
+            }
+            $version = $tag.Substring(1)
+          }
+
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Invalid version '$version'. Use a three-part version such as 1.0.2."
+          }
+
+          [xml]$project = Get-Content -LiteralPath LibFuseSharp/LibFuseSharp.csproj
+          foreach ($property in 'Version', 'AssemblyVersion', 'FileVersion') {
+            $actual = ($project.Project.PropertyGroup.$property | Select-Object -First 1).Trim()
+            if ($actual -ne $version) {
+              throw "Version mismatch: '$version' does not match <$property> '$actual' in LibFuseSharp/LibFuseSharp.csproj."
+            }
+          }
+
+          $whatsNew = Get-Content -LiteralPath WhatsNew.md -Raw
+          $marker = "# What's New in $version"
+          if (-not $whatsNew.Contains($marker, [StringComparison]::Ordinal)) {
+            throw "WhatsNew.md has no '$marker' section."
+          }
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Verified version $version"
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+          cache: true
+          cache-dependency-path: |
+            **/*.csproj
+            global.json
+
+      - name: Restore
+        run: dotnet restore LibFuseSharp.slnx
+
+      - name: Build
+        run: dotnet build LibFuseSharp.slnx --no-restore --configuration Release -warnaserror
+
+      - name: Test
+        run: >-
+          dotnet test LibFuseSharp.Tests/LibFuseSharp.Tests.csproj
+          --no-build --configuration Release
+          --logger "trx;LogFileName=test-results.trx"
+          --results-directory TestResults
+
+      - name: Pack
+        run: dotnet pack LibFuseSharp/LibFuseSharp.csproj --no-restore --configuration Release --output artifacts/nuget
+
+      - name: Validate package
+        shell: pwsh
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          $nupkg = "artifacts/nuget/LibFuseSharp.$version.nupkg"
+          if (-not (Test-Path -LiteralPath $nupkg)) {
+            throw "Expected package '$nupkg' was not produced."
+          }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $nupkg))
+          try {
+            $names = @($archive.Entries | ForEach-Object { $_.FullName })
+            foreach ($required in @(
+              'lib/net8.0/LibFuseSharp.dll',
+              'lib/net9.0/LibFuseSharp.dll',
+              'lib/net10.0/LibFuseSharp.dll',
+              'README.md',
+              'LibFuseSharp.nuspec')) {
+              if ($names -notcontains $required) {
+                throw "$nupkg is missing $required."
+              }
+            }
+          }
+          finally {
+            $archive.Dispose()
+          }
+
+          Write-Host "Validated $nupkg"
+
+      - name: Upload package
+        uses: actions/upload-artifact@v7
+        with:
+          name: nuget-package
+          path: artifacts/nuget/*.nupkg
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: publish NuGet and GitHub release
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Download package
+        uses: actions/download-artifact@v8
+        with:
+          name: nuget-package
+          path: artifacts/nuget
+
+      - name: Publish to NuGet
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${NUGET_API_KEY:-}" ]; then
+            echo "::error::The NUGET_API_KEY repository secret is not configured."
+            exit 1
+          fi
+          nupkg="artifacts/nuget/LibFuseSharp.${VERSION}.nupkg"
+          test -f "$nupkg"
+          dotnet nuget push "$nupkg" \
+            --api-key "$NUGET_API_KEY" \
+            --source https://api.nuget.org/v3/index.json
+
+      - name: Build release notes
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        shell: pwsh
+        run: |
+          $whatsNew = Get-Content -LiteralPath WhatsNew.md -Raw
+          $marker = "# What's New in $env:VERSION"
+          $start = $whatsNew.IndexOf($marker, [StringComparison]::Ordinal)
+          if ($start -lt 0) {
+            throw "WhatsNew.md has no '$marker' section."
+          }
+
+          $next = $whatsNew.IndexOf("# What's New in ", $start + $marker.Length, [StringComparison]::Ordinal)
+          $section = if ($next -lt 0) { $whatsNew.Substring($start) } else { $whatsNew.Substring($start, $next - $start) }
+          $section = ($section -replace '(?m)^(#{1,5}) ', '$1# ').Trim()
+
+          $previous = ''
+          try {
+            $previous = (git describe --tags --abbrev=0 HEAD^ 2>$null).Trim()
+          } catch {
+            $previous = ''
+          }
+
+          $header = @"
+          LibFuseSharp $env:VERSION is available on [NuGet](https://www.nuget.org/packages/LibFuseSharp/$env:VERSION) and as the attached package.
+
+          Supports .NET 8, 9 and 10 on Linux (libfuse3) and macOS (macFUSE).
+          "@
+
+          $compare = if ($previous) {
+            "`n`n---`n`n**Full Changelog**: https://github.com/$env:GITHUB_REPOSITORY/compare/$previous...v$env:VERSION`n"
+          } else {
+            "`n"
+          }
+
+          $notes = $header.Trim() + "`n`n" + $section + $compare
+          Set-Content -LiteralPath release-notes.md -Value $notes -Encoding utf8
+          Write-Host "release-notes.md written ($($notes.Length) chars, previous tag: '$previous')"
+
+      - name: Create or update GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          nupkg="artifacts/nuget/LibFuseSharp.${VERSION}.nupkg"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" "$nupkg" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$tag" "$nupkg" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "LibFuseSharp ${VERSION}" \
+              --notes-file release-notes.md
+          fi

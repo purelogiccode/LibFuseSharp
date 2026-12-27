@@ -6,6 +6,7 @@ namespace LibFuseSharp.Tests;
 /// Tests the FUSE library resolver and availability probe. Probes use explicit candidate
 /// lists so the outcome is deterministic regardless of whether the host has FUSE 3.
 /// </summary>
+[Collection("Console")]
 public class FuseInteropTests
 {
     /// <summary>
@@ -16,6 +17,8 @@ public class FuseInteropTests
     {
         FuseInterop.RegisterResolver();
         FuseInterop.RegisterResolver();
+
+        Parallel.For(0, 8, _ => FuseInterop.RegisterResolver());
     }
 
     /// <summary>
@@ -113,5 +116,32 @@ public class FuseInteropTests
     {
         Assert.False(FuseInterop.TryLoadLibrary(["   "], out var libraryPath));
         Assert.Null(libraryPath);
+    }
+
+    /// <summary>
+    /// Verifies blank candidates are skipped and do not prevent probing later entries.
+    /// </summary>
+    [Fact]
+    public void TryLoadLibrary_WithBlankCandidates_ReturnsFalseWithoutThrowing()
+    {
+        var bogus = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".dll");
+
+        Assert.False(FuseInterop.TryLoadLibrary([string.Empty, "   ", bogus], out var libraryPath));
+        Assert.Null(libraryPath);
+    }
+
+    /// <summary>
+    /// Verifies an unsupported operating system is reported as unavailable even when the
+    /// supplied candidate itself can be loaded.
+    /// </summary>
+    [Fact]
+    public void Check_OnUnsupportedOperatingSystem_ReturnsFalse()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        Assert.False(FuseAvailability.Check(out _, ["kernel32.dll"], printInstructions: false));
     }
 }

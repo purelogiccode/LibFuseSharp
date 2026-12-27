@@ -19,7 +19,12 @@ internal static class FuseInterop
     /// </summary>
     private const string LibraryName = "fuse3";
 
-    private static int _resolverRegistered;
+#if NET9_0_OR_GREATER
+    private static readonly Lock ResolverLock = new();
+#else
+    private static readonly object ResolverLock = new();
+#endif
+    private static bool _resolverRegistered;
 
     /// <summary>
     /// Registers the DLL import resolver that maps <see cref="LibraryName"/> to the
@@ -29,12 +34,16 @@ internal static class FuseInterop
     {
         try
         {
-            if (Interlocked.Exchange(ref _resolverRegistered, 1) != 0)
+            lock (ResolverLock)
             {
-                return;
-            }
+                if (_resolverRegistered)
+                {
+                    return;
+                }
 
-            NativeLibrary.SetDllImportResolver(typeof(FuseInterop).Assembly, Resolve);
+                NativeLibrary.SetDllImportResolver(typeof(FuseInterop).Assembly, Resolve);
+                _resolverRegistered = true;
+            }
         }
         catch (Exception ex)
         {
@@ -63,21 +72,33 @@ internal static class FuseInterop
     /// <returns><see langword="true"/> when a candidate could be loaded; otherwise <see langword="false"/>.</returns>
     internal static bool TryLoadLibrary(IEnumerable<string> candidates, out string? libraryPath)
     {
+        libraryPath = null;
         try
         {
             foreach (var candidate in candidates)
             {
-                if (NativeLibrary.TryLoad(candidate, out var handle))
+                if (string.IsNullOrWhiteSpace(candidate))
                 {
-                    // The probe only checks loadability; release the reference so repeated
-                    // probes do not accumulate native handles.
-                    NativeLibrary.Free(handle);
-                    libraryPath = candidate;
-                    return true;
+                    continue;
+                }
+
+                try
+                {
+                    if (NativeLibrary.TryLoad(candidate, out var handle))
+                    {
+                        // The probe only checks loadability; release the reference so repeated
+                        // probes do not accumulate native handles.
+                        NativeLibrary.Free(handle);
+                        libraryPath = candidate;
+                        return true;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Debug(ex, "Could not probe FUSE library candidate '{Candidate}'", candidate);
                 }
             }
 
-            libraryPath = null;
             return false;
         }
         catch (Exception ex)
@@ -97,9 +118,21 @@ internal static class FuseInterop
 
         foreach (var candidate in EnumerateCandidates())
         {
-            if (NativeLibrary.TryLoad(candidate, out var handle))
+            if (string.IsNullOrWhiteSpace(candidate))
             {
-                return handle;
+                continue;
+            }
+
+            try
+            {
+                if (NativeLibrary.TryLoad(candidate, out var handle))
+                {
+                    return handle;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Debug(ex, "Could not load FUSE library candidate '{Candidate}'", candidate);
             }
         }
 
@@ -110,8 +143,12 @@ internal static class FuseInterop
     {
         // LIBFUSESHARP_LIBRARY is the current name; the old SIMPLEXISODRIVE_FUSE_LIBRARY
         // name is still honored so existing SimpleXisoDrive installations keep working.
-        var overridePath = Environment.GetEnvironmentVariable("LIBFUSESHARP_LIBRARY")
-                           ?? Environment.GetEnvironmentVariable("SIMPLEXISODRIVE_FUSE_LIBRARY");
+        var overridePath = Environment.GetEnvironmentVariable("LIBFUSESHARP_LIBRARY");
+        if (string.IsNullOrWhiteSpace(overridePath))
+        {
+            overridePath = Environment.GetEnvironmentVariable("SIMPLEXISODRIVE_FUSE_LIBRARY");
+        }
+
         if (!string.IsNullOrWhiteSpace(overridePath))
         {
             yield return overridePath;
@@ -271,7 +308,8 @@ internal static class FuseInterop
     /// kernel never serves this from cache, so it reliably wakes a blocked FUSE loop.
     /// </summary>
     /// <param name="path">The mounted path to poke.</param>
-    internal static void PokeMountPoint(string path)
+    /// <returns><see langword="true"/> when the <c>statfs</c> call succeeded; otherwise <see langword="false"/>.</returns>
+    internal static bool PokeMountPoint(string path)
     {
         var buffer = Marshal.AllocHGlobal(StatFsBufferSize);
         try
@@ -281,7 +319,10 @@ internal static class FuseInterop
             {
                 // The poke still woke the loop in most cases; log for diagnostics.
                 Log.Debug("statfs poke for '{MountPoint}' returned {Result}", path, result);
+                return false;
             }
+
+            return true;
         }
         catch (Exception ex)
         {
@@ -402,8 +443,8 @@ internal struct FuseOperationsLinux
 /// <summary>
 /// The macFUSE <c>fuse_operations</c> layout, truncated after <c>destroy</c>.
 /// macFUSE inserts a Darwin-only <c>setattr</c> callback after <c>getattr</c>.
-/// The library is entered through the exported <c>fuse_new</c> symbol, which selects
-/// the vanilla (non-Darwin) signatures for <c>getattr</c>, <c>statfs</c> and
+/// The library is entered through the ABI-compat <c>fuse_new_31</c> symbol, which
+/// selects the vanilla (non-Darwin) signatures for <c>getattr</c>, <c>statfs</c> and
 /// <c>readdir</c>, so the remaining fields match the upstream layout.
 /// </summary>
 [StructLayout(LayoutKind.Sequential)]

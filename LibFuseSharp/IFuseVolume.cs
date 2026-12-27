@@ -32,7 +32,11 @@ public interface IFuseVolume
     /// Enumerates the child entries of the directory at the specified path.
     /// </summary>
     /// <param name="path">The POSIX directory path to list (<c>/</c> for the root).</param>
-    /// <returns>The entries contained in the directory; empty if the path is not a valid directory.</returns>
+    /// <returns>
+    /// The entries contained in the directory; empty if the path is not a valid directory.
+    /// Entries with empty names, <c>.</c>, <c>..</c>, path separators or duplicate names are
+    /// ignored when the directory is exposed through FUSE.
+    /// </returns>
     IEnumerable<IFuseEntry> GetFolderList(string path);
 
     /// <summary>
@@ -41,7 +45,7 @@ public interface IFuseVolume
     /// <param name="entry">The file entry to read from.</param>
     /// <param name="buffer">The buffer that receives the data.</param>
     /// <param name="offset">The byte offset within the file at which to start reading.</param>
-    /// <returns>The number of bytes read.</returns>
+    /// <returns>The number of bytes read, between zero and <paramref name="buffer"/>'s length.</returns>
     /// <exception cref="IOException">Thrown when the underlying data cannot be read.</exception>
     int ReadFile(IFuseEntry entry, Span<byte> buffer, long offset);
 }

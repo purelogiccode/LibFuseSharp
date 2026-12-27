@@ -147,6 +147,26 @@ public class FuseHelperTests
     }
 
     /// <summary>
+    /// Verifies an offset beyond the end of the list (including values that do not fit
+    /// in an <see cref="int"/>) fills nothing and does not throw.
+    /// </summary>
+    [Fact]
+    public void FillDirectory_HugeOffset_FillsNothing()
+    {
+        var names = new List<string> { ".", ".." };
+        var count = 0;
+
+        var result = FuseFileSystem.FillDirectory(names, long.MaxValue, (_, _) =>
+        {
+            count++;
+            return 0;
+        });
+
+        Assert.Equal(0, result);
+        Assert.Equal(0, count);
+    }
+
+    /// <summary>
     /// Verifies an offset at the end of the list fills nothing.
     /// </summary>
     [Fact]

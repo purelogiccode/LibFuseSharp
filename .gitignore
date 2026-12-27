@@ -18,6 +18,11 @@
 *.nupkg
 # NuGet Symbol Packages
 *.snupkg
+artifacts/
+
+# Test results and InspectCode output
+TestResults/
+InspectCode*.log
 
 # Windows image file caches
 Thumbs.db
